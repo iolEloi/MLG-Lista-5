@@ -15,10 +15,15 @@ header-includes:
 knitr::opts_chunk$set(echo = TRUE, dev = "ragg_png", dpi = 200, cache = TRUE)
 ```
 
-```{r}
-### Carregar bibliotecas aqui (ou em outro lugar, whatever)
+### Carregamento de bibliotecas
+```{r, include = FALSE}
+#install.packages('VGAM')
+#install.packages('readxl')
+#install.packages('mice')
 
-
+library(VGAM)
+library(readxl)
+library(mice)
 ```
 
 
@@ -28,7 +33,156 @@ knitr::opts_chunk$set(echo = TRUE, dev = "ragg_png", dpi = 200, cache = TRUE)
 
 # Exercício 2
 
+### Importação do banco de dados
+```{r, echo = TRUE}
+data(iris)
+```
+
+### Item a)
+
+Ajuste do modelo:
+```{r, echo = TRUE, warning = FALSE}
+modini = vglm(Species ~ Sepal.Length + Sepal.Width + Petal.Length +
+                Petal.Width, family = multinomial, data=iris)
+
+summary(modini)
+```
+
+Seleção automática de covariáveis por Stepwise:
+```{r, echo = TRUE, warning = FALSE}
+mod0 = vglm(Species ~ 1, family = multinomial, data=iris) 
+
+modstep = step4vglm(mod0, scope = list(upper = modini, lower = mod0),
+                direction = 'both', trace = FALSE)
+
+summary(modstep)
+```
+
+### Item b)
+
+Bom, uma vez que o modelo teve um ajuste um tanto quanto duvidoso (tive que suprimir os inúmeros warnings), não parece ser possível confiar no teste de Wald feito direto no *summary()* do modelo. Façamos os TRV's. Iniciemos com Petal.Width:
+```{r, echo = TRUE, warning = FALSE}
+formula(modstep)
+
+mod_nopetwid = vglm(Species ~ Petal.Length + Sepal.Width, family = multinomial,
+                    data = iris)
+
+lrtest(modstep, mod_nopetwid)
+```
+A um nível de significância de 5%, portanto, rejeitamos a hipótese de que o efeito associado à covariável no preditor linear é nulo e, portanto, a damos como significativa. Partamos para Petal.Length:
+
+```{r, echo = TRUE, warning = FALSE}
+mod_nopetlen = vglm(Species ~ Petal.Width + Sepal.Width, family = multinomial,
+                    data = iris)
+
+lrtest(modstep, mod_nopetlen)
+```
+A hipótese nula é, novamente, rejeitada, e a covariável é dita significativa. Por fim, Sepal.Width:
+
+```{r, echo = TRUE, warning = FALSE}
+mod_nosepwid = vglm(Species ~ Petal.Width + Petal.Length, family = multinomial,
+                    data = iris)
+
+lrtest(modstep, mod_nosepwid)
+```
+A conclusão ainda é de que a covariável é significativa a 5%, porém, o p-valor foi um pouco maior e a conclusão não se mantém a, por exemplo, 2% de significância. Prosseguiremos com a covariável de qualquer forma, mantendo o nível de referência.
+
+### Item c)
+
+```{r, echo = TRUE}
+exp(coef(modstep))
+```
+
+Assim, pode-se dizer, sabendo que a referência é a Virginica e a primeira e a segunda categorias são, respectivamente, as espécies Setosa e Versicolor:
+\begin{itemize}
+  \item Estima-se que a chance entre a flor ser do tipo Setosa contra ser do tipo Virginica diminui em quase 100% ao aumentar a largura da pétala em 1 unidade, mantendo as demais covariáveis constantes;
+  \item Estima-se que a chance de uma flor ser do tipo Versicolor contra ser do tipo Virginica aumenta em cerca de 4340 vezes com o aumento em uma unidade na largura da sépala, mantendo as demais covariáveis constantes;
+  \item Estima-se que a chance de uma flor ser do tipo Setosa contra ser do tipo Virginica diminui em cerca de 99,962% com o aumento de uma unidade no comprimento da pétala, mantendo as demais covariáveis constantes.
+\end{itemize}
+
+### Item d)
+
+```{r, echo = TRUE}
+# Estimativas
+p0 = fitted.values(modstep)[ ,3]
+p1 = fitted.values(modstep)[ ,1]
+p2 = fitted.values(modstep)[ ,2]
+
+# Estimados
+ychap = numeric(0)
+for(i in 1:nrow(fitted.values(modstep))){
+  ychap = append(ychap, which.max(fitted.values(modstep)[i, ]))
+}
+
+# Matriz de confusão
+table(iris$Species, ychap)
+```
+
+Vemos, portanto, que houveram apenas 3 erros de alocação: duas vezes observações cuja espécie era Versicolor foram alocadas como Virginica, e 1 vez uma observação da espécie Virginica foi tomada com Versicolor, a partir deste método de alocação.
 
 
 
 # Exercício 3
+
+### Importação:
+
+```{r, echo = TRUE}
+data = read_excel('/home/elio/Downloads/datasets/dados_claudic.xlsx')
+
+# Vou dar uma inputada nesses dados faltantes, só para ver como faz.
+
+inpt = mice(data, method = "norm.predict", m = 1, maxit = 5, printFlag = FALSE)
+
+data = complete(inpt)
+
+data$classif_itb = ordered(data$classif_itb, 
+                           levels = c("leve", "moderada", "grave"))
+```
+
+#Item a)
+
+```{r, echo = TRUE}
+mod = vglm(classif_itb ~ .,family = cumulative(logitlink, 
+                 parallel = TRUE), data =data)
+summary(mod)
+```
+Note que, aqui, o melhor pode ser algum teste com correção de amostra pequena, mas não vou entrar nesse parênteses aqui. Ainda assim, não vou confiar muito no teste de Wald, especialmente, uma vez que ele é notório por problemas com essas coisas.
+
+```{r, echo = TRUE}
+mod_nocr = vglm(classif_itb ~ VOP_CF + `Distância percorrida - total` + 
+                `Distância percorrida - livre de dor`,
+                family = cumulative(logitlink, parallel = TRUE), data =data)
+lrtest(mod, mod_nocr) #n/ rejeita
+
+mod_nocr_nodliv = vglm(classif_itb ~ VOP_CF + `Distância percorrida - total`,
+                family = cumulative(logitlink, parallel = TRUE), data =data)
+lrtest(mod, mod_nocr_nodliv) #n/ rejeita
+
+summary(mod_nocr_nodliv) #pelo Wald, não tiraria mais nada. Vamos ver:
+
+mod_nocr_nodliv_nocf = vglm(classif_itb ~ `Distância percorrida - total`,
+                family = cumulative(logitlink, parallel = TRUE), data =data)
+lrtest(mod, mod_nocr_nodliv_nocf) # rejeita
+
+modred = mod_nocr_nodliv
+```
+
+# Item b)
+
+```{r, echo = TRUE}
+mod_nom = vglm(formula(modred), family = multinomial,
+                    data = data)
+
+lrtest(mod_nom, modred) #n/ rejeita
+```
+
+Assim, podemos concluir que, a um nível de singnificância de 5%, não há evidências de que a suposição de chances proporcionais não seja satisfeita.
+
+# Item c)
+```{r, echo = TRUE}
+exp(coef(modred))
+```
+
+Portanto, pode-se dizer que:
+- Estima-se que a chance de ocorrência de um nível não baixo da doença, em relação a um nível mais baixo, diminui em cerca de 16.7% a cada m/s de aumento na VOP_CF, mantendo as demais covariáveis constantes;
+- Estima-se que a chance de ocorrência de um nível não baixo da doença, em relação a um nível mais baixo, aumenta em cerca de 0.99% a cada (unidade, possivelmente metros) de distância total percorrida, mantendo as demais covariáveis constantes.
