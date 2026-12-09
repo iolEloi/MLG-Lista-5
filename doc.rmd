@@ -16,19 +16,706 @@ knitr::opts_chunk$set(echo = TRUE, dev = "ragg_png", dpi = 200, cache = TRUE)
 ```
 
 ### Carregamento de bibliotecas
-```{r, include = FALSE}
+```{r, message=FALSE, warning=FALSE}
 #install.packages('VGAM')
 #install.packages('readxl')
-#install.packages('mice')
 
-library(VGAM)
+set.seed(1241369)
 library(readxl)
+library(robustbase) #essa aqui é culpa do Gilberto.
+library(dplyr)
+library(doBy)
+library(lmtest)
+library(statmod)
+library(gamlss)
+library(MASS)
+library(VGAM)
 library(mice)
-```
+library(foreign)
+library(nnet)
+library(ggplot2)
+library(reshape2)
+library(car)
+library(DHARMa)
+library(knitr)
 
+gerar_modelos_sem_obs <- function(modelo, pontos, qtd_tirar = 1:length(pontos), envir = parent.frame()) {
+  nome_base <- deparse(substitute(modelo))
+  dados_orig <- eval(modelo$call$data, envir = envir)
+  nomes_criados <- c(nome_base)
+  
+  for (k in qtd_tirar) {
+    if (k > length(pontos)) next
+    
+    combinacoes <- if (length(pontos) == 1) matrix(pontos, nrow = 1) else combn(pontos, k)
+    
+    for (j in seq_len(ncol(combinacoes))) {
+      obs_removidas <- combinacoes[, j]
+      sufixo <- paste(obs_removidas, collapse = "_")
+      nome_novo <- paste0(nome_base, "_sem_obs_", sufixo)
+      
+      dados_sub <- dados_orig[-obs_removidas, ]
+      mod_atualizado <- update(modelo, data = dados_sub)
+      assign(nome_novo, mod_atualizado, envir = envir)
+      nomes_criados <- c(nomes_criados, nome_novo)
+    }
+  }
+  
+  cat("Modelos criados:\n", paste("-", nomes_criados[-1], collapse = "\n"), "\n")
+  invisible(nomes_criados)
+}
+
+tabela_quali <- function(dados, var, digitos = 2) {
+  res <- dados |>
+    dplyr::group_by(dplyr::across(dplyr::all_of(var))) |>
+    dplyr::summarise(
+      n       = dplyr::n(),
+      Min     = min(cmsin, na.rm = TRUE),
+      Q1      = unname(quantile(cmsin, 0.25, na.rm = TRUE)),
+      Mediana = median(cmsin, na.rm = TRUE),
+      Media   = mean(cmsin, na.rm = TRUE),
+      Q3      = unname(quantile(cmsin, 0.75, na.rm = TRUE)),
+      Max     = max(cmsin, na.rm = TRUE),
+      DP      = sd(cmsin, na.rm = TRUE),
+      CV_pct  = (sd(cmsin, na.rm = TRUE) / mean(cmsin, na.rm = TRUE)) * 100,
+      .groups = "drop"
+    ) |>
+    dplyr::mutate(dplyr::across(Min:CV_pct, ~ round(.x, digitos)))
+  
+  as.data.frame(res)
+}
+
+
+diagnostico_mlgd <- function(modelo) {
+  y     <- as.numeric(modelo$y)
+  n     <- length(y)
+  mu    <- as.numeric(fitted(modelo, what = "mu"))
+  sigma <- as.numeric(fitted(modelo, what = "sigma"))
+  phi   <- 1 / (sigma^2) # Precisão (phi_i = 1 / sigma_i^2)
+  fam   <- modelo$family[1]
+  
+  X <- model.matrix(modelo, what = "mu")
+  Z <- model.matrix(modelo, what = "sigma")
+  
+  if (fam == "GA") {
+    # Gama com ligação log para mu e para phi
+    V_mu      <- mu^2
+    w_i       <- rep(1, n) # (dmu/deta)^2 / V(mu) = mu^2 / mu^2 = 1
+    u_i       <- pmax((y / mu) - log(y / mu) - 1, 1e-12)
+    d1_sq     <- 2 * phi * u_i
+    score_phi <- log(phi * y / mu) - (y / mu) + 1 - digamma(phi) # t_i + c'(y_i, phi_i)
+    D_i       <- trigamma(phi) - 1 / phi                         # -c''(y_i, phi_i)
+    P_i       <- phi                                             # dphi/dzeta (ligação log)
+    
+    # Componente do desvio da precisão: resolve log(phi_tilde) - digamma(phi_tilde) = u_i
+    d2_sq <- numeric(n)
+    for (i in seq_len(n)) {
+      ui <- u_i[i]
+      phi_tilde <- uniroot(
+        function(p) log(p) - digamma(p) - ui,
+        interval = c(0.45 / ui, 1.05 / ui)
+      )$root
+      ll_sat   <- phi_tilde * (log(phi_tilde) - 1 - ui) - lgamma(phi_tilde)
+      ll_mod   <- phi[i]    * (log(phi[i])    - 1 - ui) - lgamma(phi[i])
+      d2_sq[i] <- max(0, 2 * (ll_sat - ll_mod))
+    }
+    
+  } else if (fam == "IG") {
+    # Normal Inversa com ligação log para mu e para phi
+    V_mu      <- mu^3
+    w_i       <- 1 / mu # (dmu/deta)^2 / V(mu) = mu^2 / mu^3 = 1/mu
+    d0        <- pmax((y - mu)^2 / (mu^2 * y), 1e-12)
+    d1_sq     <- phi * d0
+    score_phi <- 1 / (2 * phi) - d0 / 2
+    D_i       <- 1 / (2 * phi^2)
+    P_i       <- phi
+    d2_sq     <- pmax(0, phi * d0 - log(phi * d0) - 1)
+    
+  } else {
+    stop("Função configurada para famílias GA ou IG com ligação logarítmica.")
+  }
+  
+  # Diagonais das matrizes de projeção H e R via decomposição QR
+  h_ii <- rowSums(qr.Q(qr(X * sqrt(phi * w_i)))^2)
+  r_ii <- rowSums(qr.Q(qr(Z * (sqrt(D_i) * P_i)))^2)
+  
+  # Resíduos padronizados de Pearson (slide 20)
+  t_P1 <- sqrt(phi) * (y - mu) / sqrt(V_mu * (1 - h_ii))
+  t_P2 <- score_phi / sqrt(D_i * (1 - r_ii))
+  
+  # Resíduos componentes do desvio (slide 22)
+  t_D1 <- sign(y - mu) * sqrt(d1_sq) / sqrt(1 - h_ii)
+  t_D2 <- sign(score_phi) * sqrt(d2_sq) / sqrt(1 - r_ii)
+  
+  # Distância de Cook aproximada (slide 24)
+  cook_beta  <- (h_ii / (1 - h_ii)) * (t_P1^2)
+  cook_gamma <- (r_ii / (1 - r_ii)) * (t_P2^2)
+  
+  data.frame(
+    idx = seq_len(n), y = y, mu = mu, sigma = sigma, phi = phi,
+    h_ii = h_ii, r_ii = r_ii,
+    t_P1 = t_P1, t_P2 = t_P2,
+    t_D1 = t_D1, t_D2 = t_D2,
+    cook_beta = cook_beta, cook_gamma = cook_gamma
+  )
+}
+
+envelope_mlgd <- function(modelo, dados, B = 100, nivel = 0.95) {
+  diag_obs <- diagnostico_mlgd(modelo)
+  n        <- nrow(diag_obs)
+  fam      <- modelo$family[1]
+  resp     <- as.character(formula(modelo, what = "mu"))[2]
+  f_mu     <- formula(modelo, what = "mu")
+  f_sig    <- formula(modelo, what = "sigma")
+  fam_expr <- modelo$call$family
+  
+  mat_D1 <- matrix(NA_real_, nrow = n, ncol = B)
+  mat_D2 <- matrix(NA_real_, nrow = n, ncol = B)
+  
+  for (b in seq_len(B)) {
+    y_sim <- if (fam == "GA") {
+      rGA(n, mu = diag_obs$mu, sigma = diag_obs$sigma)
+    } else {
+      rIG(n, mu = diag_obs$mu, sigma = diag_obs$sigma)
+    }
+    
+    dados_sim <- dados
+    dados_sim[[resp]] <- y_sim
+    
+    mod_sim <- tryCatch(
+      eval(bquote(gamlss(
+        formula       = .(f_mu),
+        sigma.formula = .(f_sig),
+        family        = .(fam_expr),
+        data          = dados_sim,
+        control       = gamlss.control(n.cyc = 150, trace = FALSE)
+      ))),
+      error = function(e) NULL
+    )
+    
+    if (!is.null(mod_sim) && isTRUE(mod_sim$converged)) {
+      d_sim <- tryCatch(diagnostico_mlgd(mod_sim), error = function(e) NULL)
+      if (!is.null(d_sim)) {
+        mat_D1[, b] <- sort(d_sim$t_D1)
+        mat_D2[, b] <- sort(d_sim$t_D2)
+      }
+    }
+  }
+  
+  z_esp <- qnorm(ppoints(n))
+  alfa  <- (1 - nivel) / 2
+  
+  plot_env <- function(res_obs, mat_sim, titulo, ylab) {
+    lim_inf <- apply(mat_sim, 1, quantile, probs = alfa,     na.rm = TRUE)
+    mediana <- apply(mat_sim, 1, quantile, probs = 0.5,      na.rm = TRUE)
+    lim_sup <- apply(mat_sim, 1, quantile, probs = 1 - alfa, na.rm = TRUE)
+    
+    faixa <- range(c(res_obs, lim_inf, lim_sup), finite = TRUE)
+    plot(z_esp, sort(res_obs), pch = 20, cex = 0.8, ylim = faixa,
+         xlab = "Percentil da N(0,1)", ylab = ylab, main = titulo)
+    lines(z_esp, lim_inf, lty = 1, col = "gray30")
+    lines(z_esp, mediana, lty = 2, col = "red")
+    lines(z_esp, lim_sup, lty = 1, col = "gray30")
+  }
+  
+  # Salva e força margens padrão (evita sobreposição causada por plot/wp do gamlss)
+  op <- par(no.readonly = TRUE)
+  on.exit(par(op), add = TRUE)
+  par(mfrow = c(1, 2), mar = c(4.5, 4.5, 3, 1.5), oma = c(0, 0, 0, 0), mgp = c(2.5, 0.8, 0))
+  
+  plot_env(diag_obs$t_D1, mat_D1, "Envelope - Média",     "Resíduo Componente do Desvio")
+  plot_env(diag_obs$t_D2, mat_D2, "Envelope - Dispersão", "Resíduo Componente do Desvio")
+}
+
+tabela_sensibilidade <- function(modelo, dados, pontos) {
+  f_mu     <- formula(modelo, what = "mu")
+  f_sig    <- formula(modelo, what = "sigma")
+  fam_expr <- modelo$call$family
+  
+  ajustar_sub <- function(remover) {
+    dados_sub <- dados[-remover, ]
+    eval(bquote(gamlss(
+      formula       = .(f_mu),
+      sigma.formula = .(f_sig),
+      family        = .(fam_expr),
+      data          = dados_sub,
+      control       = gamlss.control(n.cyc = 200, trace = FALSE)
+    )))
+  }
+  
+  b_mu_orig  <- coef(modelo, what = "mu")
+  b_sig_orig <- coef(modelo, what = "sigma")
+  
+  conjuntos <- c(as.list(pontos), list(pontos))
+  nomes_col <- c(paste0("Sem_", pontos), "Sem_todas")
+  
+  mat_mu  <- matrix(NA_real_, nrow = length(b_mu_orig),  ncol = length(conjuntos))
+  mat_sig <- matrix(NA_real_, nrow = length(b_sig_orig), ncol = length(conjuntos))
+  
+  for (j in seq_along(conjuntos)) {
+    mod_j <- ajustar_sub(conjuntos[[j]])
+    mat_mu[, j]  <- ((coef(mod_j, "mu")    - b_mu_orig)  / b_mu_orig)  * 100
+    mat_sig[, j] <- ((coef(mod_j, "sigma") - b_sig_orig) / b_sig_orig) * 100
+  }
+  
+  colnames(mat_mu)  <- nomes_col
+  colnames(mat_sig) <- nomes_col
+  
+  tab_mu <- data.frame(
+    Parametro  = names(b_mu_orig),
+    Estimativa = round(b_mu_orig, 5),
+    round(mat_mu, 2),
+    row.names = NULL
+  )
+  
+  # Estimativa exibida em termos de phi (log(phi) = -2 * log(sigma)); a mudança % é idêntica
+  tab_phi <- data.frame(
+    Parametro  = names(b_sig_orig),
+    Estimativa_phi = round(-2 * b_sig_orig, 5),
+    round(mat_sig, 2),
+    row.names = NULL
+  )
+  
+  list(Media = tab_mu, Precisao = tab_phi)
+}
+
+grafico_leverage <- function(modelo, k = 0, parte = c("ambos", "mu", "sigma")) {
+  parte <- match.arg(parte)
+  mu    <- as.numeric(fitted(modelo, what = "mu"))
+  phi   <- 1 / (as.numeric(fitted(modelo, what = "sigma"))^2)
+  fam   <- modelo$family[1]
+  n     <- length(mu)
+  idx   <- seq_len(n)
+  
+  if (!fam %in% c("GA", "IG")) {
+    stop("Função configurada para famílias GA ou IG com ligação logarítmica.")
+  }
+  
+  X    <- model.matrix(modelo, what = "mu")
+  Z    <- model.matrix(modelo, what = "sigma")
+  w_i  <- if (fam == "GA") rep(1, n) else 1 / mu
+  D_i  <- if (fam == "GA") trigamma(phi) - 1 / phi else 1 / (2 * phi^2)
+  P_i  <- phi
+  
+  h_ii <- rowSums(qr.Q(qr(X * sqrt(phi * w_i)))^2)
+  r_ii <- rowSums(qr.Q(qr(Z * (sqrt(D_i) * P_i)))^2)
+  
+  rotular_top <- function(x, y_val, k) {
+    if (k <= 0) return(integer(0))
+    ord <- order(y_val, decreasing = TRUE)[seq_len(min(k, length(y_val)))]
+    text(x[ord], y_val[ord], labels = ord, pos = 3, cex = 0.8, col = "red")
+    ord
+  }
+  
+  op <- par(no.readonly = TRUE)
+  on.exit(par(op), add = TRUE)
+  par(
+    mfrow = if (parte == "ambos") c(1, 2) else c(1, 1),
+    mar   = c(4.5, 4.5, 3, 1.5),
+    oma   = c(0, 0, 0, 0),
+    mgp   = c(2.5, 0.8, 0)
+  )
+  
+  top_h <- integer(0)
+  top_r <- integer(0)
+  
+  if (parte %in% c("ambos", "mu")) {
+    plot(idx, h_ii, pch = 20, cex = 0.8, xlab = "Índice", ylab = "Medida h",
+         main = "Alavancagem - Média", ylim = c(0, max(h_ii) * 1.15))
+    top_h <- rotular_top(idx, h_ii, k)
+  }
+  
+  if (parte %in% c("ambos", "sigma")) {
+    plot(idx, r_ii, pch = 20, cex = 0.8, xlab = "Índice", ylab = "Medida r",
+         main = "Alavancagem - Dispersão", ylim = c(0, max(r_ii) * 1.15))
+    top_r <- rotular_top(idx, r_ii, k)
+  }
+  
+  invisible(list(h_ii = h_ii, r_ii = r_ii, top_h = top_h, top_r = top_r))
+}
+
+grafico_cook <- function(modelo, k = 0, parte = c("ambos", "mu", "sigma")) {
+  parte <- match.arg(parte)
+  y     <- as.numeric(modelo$y)
+  mu    <- as.numeric(fitted(modelo, what = "mu"))
+  phi   <- 1 / (as.numeric(fitted(modelo, what = "sigma"))^2)
+  fam   <- modelo$family[1]
+  n     <- length(y)
+  idx   <- seq_len(n)
+  
+  if (!fam %in% c("GA", "IG")) {
+    stop("Função configurada para famílias GA ou IG com ligação logarítmica.")
+  }
+  
+  X <- model.matrix(modelo, what = "mu")
+  Z <- model.matrix(modelo, what = "sigma")
+  
+  if (fam == "GA") {
+    V_mu      <- mu^2
+    w_i       <- rep(1, n)
+    score_phi <- log(phi * y / mu) - (y / mu) + 1 - digamma(phi)
+    D_i       <- trigamma(phi) - 1 / phi
+  } else {
+    V_mu      <- mu^3
+    w_i       <- 1 / mu
+    d0        <- pmax((y - mu)^2 / (mu^2 * y), 1e-12)
+    score_phi <- 1 / (2 * phi) - d0 / 2
+    D_i       <- 1 / (2 * phi^2)
+  }
+  
+  P_i        <- phi
+  h_ii       <- rowSums(qr.Q(qr(X * sqrt(phi * w_i)))^2)
+  r_ii       <- rowSums(qr.Q(qr(Z * (sqrt(D_i) * P_i)))^2)
+  t_P1       <- sqrt(phi) * (y - mu) / sqrt(V_mu * (1 - h_ii))
+  t_P2       <- score_phi / sqrt(D_i * (1 - r_ii))
+  cook_beta  <- (h_ii / (1 - h_ii)) * (t_P1^2)
+  cook_gamma <- (r_ii / (1 - r_ii)) * (t_P2^2)
+  
+  rotular_top <- function(x, y_val, k) {
+    if (k <= 0) return(integer(0))
+    ord <- order(y_val, decreasing = TRUE)[seq_len(min(k, length(y_val)))]
+    text(x[ord], y_val[ord], labels = ord, pos = 3, cex = 0.8, col = "red")
+    ord
+  }
+  
+  op <- par(no.readonly = TRUE)
+  on.exit(par(op), add = TRUE)
+  par(
+    mfrow = if (parte == "ambos") c(1, 2) else c(1, 1),
+    mar   = c(4.5, 4.5, 3, 1.5),
+    oma   = c(0, 0, 0, 0),
+    mgp   = c(2.5, 0.8, 0)
+  )
+  
+  top_cb <- integer(0)
+  top_cg <- integer(0)
+  
+  if (parte %in% c("ambos", "mu")) {
+    plot(idx, cook_beta, pch = 20, cex = 0.8, xlab = "Índice", ylab = "Distância de Cook",
+         main = "Distância de Cook - Média", ylim = c(0, max(cook_beta) * 1.15))
+    top_cb <- rotular_top(idx, cook_beta, k)
+  }
+  
+  if (parte %in% c("ambos", "sigma")) {
+    plot(idx, cook_gamma, pch = 20, cex = 0.8, xlab = "Índice", ylab = "Distância de Cook",
+         main = "Distância de Cook - Dispersão", ylim = c(0, max(cook_gamma) * 1.15))
+    top_cg <- rotular_top(idx, cook_gamma, k)
+  }
+  
+  invisible(list(cook_beta = cook_beta, cook_gamma = cook_gamma,
+                 top_cook_media = top_cb, top_cook_disp = top_cg))
+}
+```
 
 # Exercício 1
 
+Nesse exercício iremos analisar dados referentes à apólices de seguros de veículos extraídas do livro de Jong e Heller (2008) referente ao período 2004-2005, onde temos as variáveis: `valorv`, onde é o valor do veículo em 10000 dolares australianos; `expos`, onde é a exposição do veículo; `nsinistros`, onde é o número de sinistros no período; `csinistros`, onde é o custo total dos sinistros em dolares australianos; `tipov`, onde é o tipo do veículo em 11 categorias; `idadev`, onde é a idade do veículo em 4 categorias; `sexoc`, onde é o sexo do condutor principal; `areac`, onde é a área de residência do condutor principal; e `idadec`, onde é a idade do condutor principal em 6 categorias.
+
+```{r, echo=FALSE}
+claims <- read.table('~/Documents/Programas R/Banco de Dados/Dados MLG/claims.txt', header = TRUE)
+claims$cmsin <- claims$csin / claims$nsin
+
+claims$tipov[claims$tipov %in% c("BUS", "MIBUS", "PANVN", "TRUCK")] <- "HEAVY"
+claims$tipov[claims$tipov %in% c("HDTOP", "COUPE")]                 <- "SMALL"
+claims$tipov[claims$tipov %in% c("STNWG", "MCARA")]                 <- "VANS"
+
+areas  <- c("A", "B", "C", "D", "E", "F")
+idades <- 1:6
+int_num <- numeric(nrow(claims))
+
+trat <- 1
+for (i in seq_along(areas)) {
+  for (j in seq_along(idades)) {
+    int_num[claims$areac == areas[i] & claims$idadec == idades[j]] <- trat
+    trat <- trat + 1
+  }
+}
+
+claims$int_id_ar <- NA_character_
+claims$int_id_ar[int_num %in% c(1, 12, 21, 28, 35)] <- "a"
+claims$int_id_ar[int_num %in% c(6, 23, 27, 33)] <- "b"
+claims$int_id_ar[int_num %in% c(7, 2, 13, 19)] <- "c"
+claims$int_id_ar[int_num %in% c(11, 3, 5, 8, 15, 16)] <- "d"
+claims$int_id_ar[int_num %in% c(18, 20, 26, 29, 34)] <- "e"
+claims$int_id_ar[int_num %in% c(22, 4, 24)] <- "f"
+claims$int_id_ar[int_num %in% c(25, 30, 31)] <- "g"
+claims$int_id_ar[int_num %in% c(32, 10, 17)] <- "h"
+claims$int_id_ar[int_num == 9] <- "i"
+claims$int_id_ar[int_num == 14] <- "j"
+
+claims$tipov     <- as.factor(claims$tipov)
+claims$idadev    <- as.factor(claims$idadev)
+claims$genero    <- as.factor(claims$genero)
+claims$areac     <- as.factor(claims$areac)
+claims$idadec    <- as.factor(claims$idadec)
+claims$int_id_ar <- as.factor(claims$int_id_ar)
+```
+
+Como feito anteriormente na lista 3, realizamos a mesma categorização das variáveis em estudo e agora iremos realizar a modelagem do MLG duplo do zero via pacote `gamlss` (em que o parâmetro de dispersão $\phi_i$ é parametrizado por $\sigma_i = \sqrt{\phi_i}$, mantendo equivalência exata sob ligação logarítmica). Inicialmente, realizaremos uma análise exploratória para investigar quais covariáveis influenciam a média ($\mu_i$) e quais afetam a dispersão ($\phi_i = \sigma_i^2$), tomando como referência os desvios residuais do modelo aditivo base com dispersão constante.
+
+Como critério exploratório, diferenças expressivas nas médias e medianas entre os níveis de uma covariável fornecem indícios de que ela deve compor o submodelo da média da variável resposta (`cmsin`). Por outro lado, variações acentuadas no coeficiente de variação (CV) entre categorias ou tendências nos desvios residuais indicam heterogeneidade na variabilidade relativa, fornecendo evidências para sua inclusão no submodelo da dispersão.
+
+
+```{r, echo=FALSE}
+mod_gama_base <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + idadev + genero + int_id_ar,
+  sigma.formula = ~ 1,
+  family        = GA(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+mu_base <- fitted(mod_gama_base, what = "mu")
+di      <- Gamma()$dev.resids(claims$cmsin, mu_base, wt = 1)
+y_disp  <- log1p(di)
+
+# Variáveis Categóricas
+#par(mfrow = c(2, 3))
+#boxplot(y_disp ~ tipov,  data = claims, main = "Dispersão vs tipov",  ylab = "log1p(d_i)")
+#boxplot(y_disp ~ idadev, data = claims, main = "Dispersão vs idadev", ylab = "log1p(d_i)")
+#boxplot(y_disp ~ genero, data = claims, main = "Dispersão vs genero", ylab = "log1p(d_i)")
+#boxplot(y_disp ~ areac,  data = claims, main = "Dispersão vs areac",  ylab = "log1p(d_i)")
+#boxplot(y_disp ~ idadec, data = claims, main = "Dispersão vs idadec", ylab = "log1p(d_i)")
+
+vars_quali <- c("tipov", "idadev", "genero", "int_id_ar")
+for (v in vars_quali) {
+  cat("\n--- Tabela descritiva:", v, "---\n")
+  print(tabela_quali(claims, v, digitos = 0), row.names = FALSE)
+}
+
+# Variáveis Contínuas
+par(mfrow = c(1, 2))
+
+plot(claims$valorv, y_disp, pch = 20, col = rgb(0, 0, 0, 0.3),
+     main = "Dispersão vs valorv", xlab = "valorv", ylab = "log1p(d_i)")
+lines(lowess(claims$valorv, y_disp), col = "red", lwd = 2)
+
+plot(claims$expos, y_disp, pch = 20, col = rgb(0, 0, 0, 0.3),
+     main = "Dispersão vs expos", xlab = "expos", ylab = "log1p(d_i)")
+lines(lowess(claims$expos, y_disp), col = "red", lwd = 2)
+```
+
+Analisando os dois gráficos de dispersão, observa-se uma leve heterocedasticidade ao longo de `valorv` e `expos`, o que fornece evidências de que ambas podem contribuir para o submodelo da dispersão. Para o submodelo da média, adotaremos o critério rigoroso de manter inicialmente todas as covariáveis — incluindo `valorv` e `expos` — para avaliar formalmente, por meio do Teste da Razão de Verossimilhanças (TRV), se elas exercem ou não impacto significativo sobre a média de `cmsin`.
+
+Nas tabelas descritivas das variáveis qualitativas, nota-se que `tipov`, `idadev`, `int_id_ar` e `genero` exibem variações relevantes nos custos médios, justificando a inclusão de todas no submodelo inicial da média. No submodelo da dispersão, contudo, a tentativa de incluir todas essas covariáveis simultaneamente ocasionou problemas de convergência no ajuste, tornando necessária uma especificação inicial mais seletiva. Assim, mantemos inicialmente apenas as variáveis qualitativas `int_id_ar` e `tipov` — que concentraram as maiores amplitudes no coeficiente de variação (CV) entre suas categorias —, preservando a parcimônia antes da seleção formal via Teste Wald.
+
+
+```{r, echo=FALSE, warning=FALSE}
+mod_gama <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + idadev + genero + int_id_ar,
+  sigma.formula = ~ valorv + expos + tipov + int_id_ar,
+  family        = GA(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+
+mod_gama1 <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + idadev + genero + int_id_ar,
+  sigma.formula = ~ valorv + expos + int_id_ar,
+  family        = GA(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+
+mod_gama2 <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + idadev + genero + int_id_ar,
+  sigma.formula = ~ valorv + expos,
+  family        = GA(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+mod_gama3 <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + idadev + genero + int_id_ar,
+  sigma.formula = ~ expos,
+  family        = GA(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+mod_gama4 <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + genero + int_id_ar,
+  sigma.formula = ~ expos,
+  family        = GA(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+
+mod_gama5 <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + int_id_ar,
+  sigma.formula = ~ expos,
+  family        = GA(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+mod_gama_final <- mod_gama5
+### p-valores globais dos termos da média (coluna Pr(Chi))
+##drop1(mod_gama_final, what = "mu")
+#
+### p-valores globais dos termos da dispersão (coluna Pr(Chi))
+##drop1(mod_gama_final, what = "sigma")
+#
+
+mod_gama5_const <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + int_id_ar,
+  sigma.formula = ~ 1,
+  family        = GA(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+LR.test(mod_gama5_const, mod_gama_final)
+
+```
+
+
+Como mostrado anteriormente, adotando um nível de significância de $\alpha = 5\%$, as variáveis `valorv`, `tipov` e `int_id_ar` foram removidas do submodelo da dispersão com VR Gama, permanecendo apenas `expos`. No submodelo da média dessa mesma VR, foram excluídas as variáveis `idadev` e `genero`, mantendo-se `valorv`, `expos`, `tipov` e `int_id_ar`. Por fim, comparou-se o modelo selecionado com o modelo de dispersão constante por meio do Teste da Razão de Verossimilhanças (TRV), obtendo-se um p-valor de 0.00003 ($p < 0.05$), o que fornece forte evidência estatística de que o parâmetro de dispersão não é constante para o modelo com VR Gama.
+
+Agora iremos verificar as suposições do modelo e, posteriormente, iremos verificar a presença de pontos alavancas e atípicos.
+
+
+```{r, warning=FALSE}
+plot(mod_gama_final)
+#wp(mod_gama_final, ylim.all = 1.5)
+envelope_mlgd(mod_gama_final, dados = claims, B = 100) # Substitui o WP
+```
+
+Analisando o gráfico dos **resíduos quantílicos normalizados** contra os valores ajustados, conseguimos verificar que a variância desses resíduos parece estar se diferenciando de acordo com o aumento dos valores ajustados, além de que eles se distribuem aproximadamente no intervalo de $-1{,}4$ a $4{,}2$, o que nos fornece indícios de que não temos um padrão de homocedasticidade dos resíduos. Além disso, olhando para os gráficos envelope feitos com simulações via Monte Carlo, percebemos que há uma grande quantidade de pontos que saem das bandas de confiança, o que implica que os resíduos utilizados não se comportam conforme o esperado sob a distribuição Normal padrão (evidenciando falta de adequação do modelo Gama aos dados). Sendo assim, o modelo ajustado não é adequado para continuarmos a análise e, portanto, iremos realizar a modelagem de um MLG Duplo com VR Gaussiana Inversa.
+
+Inicialmente vamos realizar o mesmo processo que fizemos com o MLG Duplo com VR Gama para acharmos possíveis variáveis candidatas à fazerem parte do nosso novo modelo.
+
+
+
+```{r}
+mod_gi_base <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + idadev + genero + int_id_ar,
+  sigma.formula = ~ 1,
+  family        = IG(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+mu_base <- fitted(mod_gi_base, what = "mu")
+di      <- inverse.gaussian()$dev.resids(claims$cmsin, mu_base, wt = 1)
+y_disp  <- log1p(di)
+
+# Variáveis Categóricas (opcional repetir, pois os valores descritivos de cmsin são os mesmos da Gama)
+vars_quali <- c("tipov", "idadev", "genero", "int_id_ar")
+for (v in vars_quali) {
+  cat("\n--- Tabela descritiva:", v, "---\n")
+  print(tabela_quali(claims, v, digitos = 0), row.names = FALSE)
+}
+
+# Variáveis Contínuas
+par(mfrow = c(1, 2), mar = c(4.5, 4.5, 3, 1.5), oma = c(0, 0, 0, 0))
+
+plot(claims$valorv, y_disp, pch = 20, col = rgb(0, 0, 0, 0.3),
+     main = "Dispersão vs valorv", xlab = "valorv", ylab = "log1p(d_i)")
+lines(lowess(claims$valorv, y_disp), col = "red", lwd = 2)
+
+plot(claims$expos, y_disp, pch = 20, col = rgb(0, 0, 0, 0.3),
+     main = "Dispersão vs expos", xlab = "expos", ylab = "log1p(d_i)")
+lines(lowess(claims$expos, y_disp), col = "red", lwd = 2)
+
+par(mfrow = c(1, 1))
+```
+
+Analisando os dois gráficos de dispersão, observa-se uma tendência de queda e redução de amplitude ao longo de `valorv`, enquanto `expos` apresenta comportamento mais estável (sem queda ou crescimento perceptível). Ainda assim, manteremos inicialmente ambas as covariáveis tanto no submodelo da média quanto no da dispersão, pois, diferentemente do ajuste Gama — em que a inclusão conjunta de termos gerou problemas de convergência —, o modelo Gaussiano Inverso convergiu sem dificuldades na forma completa, permitindo avaliar o efeito condicional de `expos` antes de qualquer exclusão.
+
+Nas tabelas descritivas das variáveis qualitativas, nota-se que `tipov`, `idadev`, `int_id_ar` e `genero` exibem variações relevantes tanto nos custos médios quanto nos coeficientes de variação (CV). Aproveitando a boa estabilidade numérica obtida com a distribuição Gaussiana Inversa, incluiremos todas essas covariáveis na especificação inicial de ambos os submodelos ($\mu$ e $\sigma$), conduzindo a redução do modelo na etapa seguinte via Teste Wald.
+
+
+```{r}
+mod_gi <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + idadev + genero + int_id_ar,
+  sigma.formula = ~ valorv + expos + tipov + idadev + genero + int_id_ar,
+  family        = IG(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+
+mod_gi1 <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + idadev + genero + int_id_ar,
+  sigma.formula = ~ valorv + expos + tipov + genero + int_id_ar,
+  family        = IG(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+
+mod_gi2 <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + idadev + genero + int_id_ar,
+  sigma.formula = ~ valorv + tipov + genero + int_id_ar,
+  family        = IG(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+
+mod_gi3 <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + idadev + genero + int_id_ar,
+  sigma.formula = ~ valorv + tipov + int_id_ar,
+  family        = IG(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+mod_gi4 <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + idadev + genero + int_id_ar,
+  sigma.formula = ~ tipov + int_id_ar,
+  family        = IG(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+
+mod_gi5 <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + idadev + genero + int_id_ar,
+  sigma.formula = ~ tipov,
+  family        = IG(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+
+mod_gi6 <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + genero + int_id_ar,
+  sigma.formula = ~ tipov,
+  family        = IG(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+mod_gi7 <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + int_id_ar,
+  sigma.formula = ~ tipov,
+  family        = IG(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+mod_gi_final <- mod_gi7
+
+mod_gi7_const <- gamlss(
+  formula       = cmsin ~ valorv + expos + tipov + int_id_ar,
+  sigma.formula = ~ 1,
+  family        = IG(mu.link = "log", sigma.link = "log"),
+  data          = claims,
+  control       = gamlss.control(n.cyc = 200, trace = FALSE)
+)
+
+
+LR.test(mod_gi7_const, mod_gi_final)
+```
+
+Como mostrado anteriormente, adotando um nível de significância de $\alpha = 5\%$, as variáveis `idadev`, `expos`, `genero`, `valorv` e `int_id_ar` foram removidas do submodelo da dispersão com variável resposta Gaussiana Inversa, permanecendo apenas `tipov`. No submodelo da média dessa mesma variável resposta, foram excluídas as variáveis `idadev` e `genero`, mantendo-se `valorv`, `expos`, `tipov` e `int_id_ar`. Por fim, comparou-se o modelo selecionado com o modelo de dispersão constante por meio do TRV, obtendo-se um p-valor de 0.1273 ($p > 0.05$), o que indica que não há evidência estatística suficiente para rejeitar a hipótese de dispersão constante no modelo com variável resposta Gaussiana Inversa, sendo suficiente, portanto, o modelo com dispersão constante.
+
+Como vimos na Lista 3, os dados não foram bem ajustados por MLGs clássicos com variável resposta Gama e Gaussiana Inversa e, mesmo utilizando MLGs Duplos neste caso para lidar com os problemas observados anteriormente, não conseguimos encontrar um modelo bem ajustado. Dado o resultado do TRV para o modelo Gaussiano Inverso e a análise de resíduos do modelo com variável resposta Gama, concluímos que o uso de MLG Duplo não é adequado para os nossos dados e problema da maneira como foram tratados, sendo assim necessárias novas recategorizações das variáveis ou o uso de outros métodos de modelagem.
 
 
 # Exercício 2
@@ -139,7 +826,7 @@ data$classif_itb = ordered(data$classif_itb,
                            levels = c("leve", "moderada", "grave"))
 ```
 
-#Item a)
+### Item a)
 
 ```{r, echo = TRUE}
 mod = vglm(classif_itb ~ .,family = cumulative(logitlink, 
@@ -167,7 +854,7 @@ lrtest(mod, mod_nocr_nodliv_nocf) # rejeita
 modred = mod_nocr_nodliv
 ```
 
-# Item b)
+### Item b)
 
 ```{r, echo = TRUE}
 mod_nom = vglm(formula(modred), family = multinomial,
@@ -178,7 +865,7 @@ lrtest(mod_nom, modred) #n/ rejeita
 
 Assim, podemos concluir que, a um nível de singnificância de 5%, não há evidências de que a suposição de chances proporcionais não seja satisfeita.
 
-# Item c)
+### Item c)
 ```{r, echo = TRUE}
 exp(coef(modred))
 ```
